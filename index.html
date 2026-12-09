@@ -467,7 +467,7 @@ function defaults() {
       methods: ['Pix', 'Débito', 'Dinheiro'],
       incomeTypes: ['Salário', 'Ganhos Extras', 'Reembolsos', 'Presentes', 'Transferências Recebidas', 'Outras Entradas'],
     },
-    cards: [], tx: [], incomes: [], fixed: [], loans: [], reserve: [], snaps: [], paid: {}, friends: [], debts: [],
+    cards: [], tx: [], incomes: [], fixed: [], loans: [], reserve: [], snaps: [], paid: {}, friends: [], debts: [], parc: {},
   };
 }
 let S = load();
@@ -553,13 +553,14 @@ function dv() {
     if (!g) { g = { key: it.inv, cardId: c.id, due, cyc: it.cyc, total: 0, items: [] }; inv.set(it.inv, g); }
     g.total = r2(g.total + it.amount); g.items.push(it);
   }
+  for (const g of inv.values()) g.parceled = !!(S.parc && S.parc[g.key]);
   return (D = { inst, inv });
 }
 const invPaid = g => !!S.paid['inv:' + g.key];
 function cardStats(card) {
   const nowKey = ym(today0());
   const invs = [...dv().inv.values()].filter(g => g.cardId === card.id).sort((a, b) => a.due - b.due);
-  const open = invs.filter(g => ym(g.due) >= nowKey && !invPaid(g));
+  const open = invs.filter(g => ym(g.due) >= nowKey && !invPaid(g) && !g.parceled);
   const used = r2(sum(open.map(g => g.total)));
   return { invs, open, used, avail: r2(card.limit - used), pct: card.limit ? used / card.limit : 0, atual: open[0] || null, prox: open[1] || null, comprom: r2(sum(open.slice(2).map(g => g.total))) };
 }
@@ -585,7 +586,7 @@ function summary(key) {
   const fixed = r2(sum(fixedItems.map(f => f.amount)));
   const loanItems = S.loans.map(l => ({ l, ...loanInfo(l, key) })).filter(x => x.active);
   const loans = r2(sum(loanItems.map(x => x.l.parcel)));
-  const faturas = [...dv().inv.values()].filter(g => g.cyc === key).sort((a, b) => a.due - b.due);
+  const faturas = [...dv().inv.values()].filter(g => g.cyc === key && !g.parceled).sort((a, b) => a.due - b.due);
   const fat = r2(sum(faturas.map(g => g.total)));
   const varTx = S.tx.filter(t => t.method !== 'Crédito' && inR(t.date));
   const variable = r2(sum(varTx.map(t => t.amount)));
@@ -596,7 +597,7 @@ function summary(key) {
   const cats = new Map();
   const add = (c, v) => cats.set(c, r2((cats.get(c) || 0) + v));
   varTx.forEach(t => add(t.cat, t.amount));
-  dv().inst.filter(i => i.cyc === key).forEach(i => add(i.t.cat, i.amount));
+  dv().inst.filter(i => i.cyc === key && !(S.parc && S.parc[i.inv])).forEach(i => add(i.t.cat, i.amount));
   const catList = [...cats].map(([name, v]) => ({ name, v })).sort((a, b) => b.v - a.v);
   const len = dayDiff(start, end);
   const r = { key, start, end, len, sS, eS, friendIn, friendOut, frOutItems, income, actualIncome, pendingSalary, hasSalary, fixed, fixedItems, loans, loanItems, faturas, fat, variable, varTx, reservedNet, reservePlan, available, catList, incs };
@@ -642,7 +643,7 @@ function netWorth() {
   const invest = S.settings.invest || 0;
   const ativos = r2(caixa + reserva + invest + aReceber);
   const loansBal = r2(sum(S.loans.map(l => { const idx = keyDiff(l.startKey, nowKey); const rem = clamp(l.total - Math.max(idx, 0), 0, l.total); const paidNow = (idx >= 0 && idx < l.total && S.paid[`loan:${l.id}:${nowKey}`]) ? 1 : 0; return Math.max(rem - paidNow, 0) * l.parcel; })));
-  const faturasFut = r2(sum([...dv().inv.values()].filter(g => ym(g.due) >= ym(today0()) && !invPaid(g)).map(g => g.total)));
+  const faturasFut = r2(sum([...dv().inv.values()].filter(g => ym(g.due) >= ym(today0()) && !invPaid(g) && !g.parceled).map(g => g.total)));
   const outras = S.settings.otherDebt || 0;
   const passivos = r2(loansBal + faturasFut + outras + aPagar);
   return { caixa, aReceber, aPagar, reserva, invest, ativos, loansBal, faturasFut, outras, passivos, net: r2(ativos - passivos) };
@@ -992,7 +993,7 @@ function planReserva() {
 function planFaturas() {
   const now = currentKey(), n = UI.fat24 ? 24 : 12;
   const rows = []; for (let i = 0; i < n; i++) {
-    const key = keyAdd(now, i), inv = [...dv().inv.values()].filter(g => g.cyc === key), by = {}; inv.forEach(g => by[g.cardId] = (by[g.cardId] || 0) + g.total);
+    const key = keyAdd(now, i), inv = [...dv().inv.values()].filter(g => g.cyc === key && !g.parceled), by = {}; inv.forEach(g => by[g.cardId] = (by[g.cardId] || 0) + g.total);
     rows.push({ key, by, tot: sum(Object.values(by)) });
   }
   return `<div class="card"><div class="h">Faturas por ciclo<small>${n} meses</small></div>${S.cards.length ? `<div class="scx"><table class="tbl"><thead><tr><th>Ciclo</th>${S.cards.map(c => `<th>${esc(c.name)}</th>`).join('')}<th>Total</th></tr></thead><tbody>
@@ -1082,7 +1083,7 @@ const hd = (title) => `<div class="hd"><h2>${title}</h2><button class="rb" data-
 function renderSheet() {
   const sh = UI.sheet, el = $('#sheet');
   if (!sh) return;
-  const fn = { tx: shTx, card: shCard, fixed: shFixed, loan: shLoan, settings: shSettings, cardDetail: shCardDetail, confirm: shConfirm, onboard: shOnboard, friend: shFriend, friendDetail: shFriendDetail, debt: shDebt }[sh.type];
+  const fn = { tx: shTx, card: shCard, fixed: shFixed, loan: shLoan, settings: shSettings, cardDetail: shCardDetail, parcFat: shParcFat, confirm: shConfirm, onboard: shOnboard, friend: shFriend, friendDetail: shFriendDetail, debt: shDebt }[sh.type];
   const old = $('.sh', el), st = old ? old.scrollTop : 0, was = el.classList.contains('open');
   const ae = document.activeElement, fk = ae && ae.dataset ? (ae.dataset.f || ae.dataset.s) : null, fa = ae && ae.dataset && ae.dataset.f ? 'f' : 's', pos = ae && ae.selectionStart;
   el.className = 'sw open' + (was ? ' re' : '');
@@ -1278,9 +1279,61 @@ function shCardDetail() {
   const invs = st.invs.filter(g => ym(g.due) >= prevYm).slice(0, 14);
   return `${hd(esc(c.name))}${ccTile(c, true).replace('data-a="cardDetail"', 'data-a="noop"')}
   <div class="kp" style="margin-top:14px"><div><small>Limite</small><b class="m">${fmt(c.limit)}</b></div><div><small>Comprometido</small><b class="m">${fmt(st.used)}</b></div><div><small>Livre</small><b class="m">${fmt(st.avail)}</b></div><div><small>Parcelas futuras</small><b class="m">${fmt(st.comprom)}</b></div></div>
-  <h3>Faturas</h3>${invs.length ? invs.map(g => { const on = invPaid(g); return `<div class="row ${on ? 'done' : ''}"><button class="ck ${on ? 'on' : ''}" data-a="togglePaidSheet" data-pk="inv:${g.key}" aria-label="Marcar paga">${ic('check', 15, 3)}</button><div class="t"><b>${keyLabel(ym(g.due))}</b><span>vence ${dShort(g.due)} · ${g.items.length} parcela${g.items.length > 1 ? 's' : ''}${on ? ' · paga' : ''}</span></div><div class="a">${M(g.total)}</div></div>
+  <h3>Faturas</h3>${invs.length ? invs.map(g => { const on = invPaid(g); return `<div class="row ${on || g.parceled ? 'done' : ''}"><button class="ck ${on || g.parceled ? 'on' : ''}" ${g.parceled ? 'data-a="noop"' : `data-a="togglePaidSheet" data-pk="inv:${g.key}"`} aria-label="Marcar paga">${ic('check', 15, 3)}</button><div class="t"><b>${keyLabel(ym(g.due))}</b><span>vence ${dShort(g.due)} · ${g.items.length} item${g.items.length > 1 ? 's' : ''}${on ? ' · paga' : ''}${g.parceled ? ' · parcelada' : ''}</span></div><div class="a">${M(g.total)}</div></div>
+    ${g.parceled ? `<button class="btn ghost sm" style="margin:0 0 8px" data-a="parcUndo" data-k="${g.key}">${ic('x', 15)} Desfazer parcelamento</button>` : (!on && ym(g.due) >= nowYm ? `<button class="btn ghost sm" style="margin:0 0 8px" data-a="parcOpen" data-k="${g.key}">${ic('repeat', 15)} Parcelar esta fatura</button>` : '')}
     <details class="adv" style="margin:0 0 6px"><summary>Ver compras ${ic('chevD', 16)}</summary>${g.items.map(i => `<div class="row" style="padding:7px 0"><div class="t"><b style="font-size:14px">${esc(i.t.desc)}</b><span>${i.t.pre ? 'valor informado no cartão' : `${esc(i.t.cat)} · parcela ${i.k}/${i.N}`}</span></div><div class="a" style="font-size:14px">${M(i.amount)}</div></div>`).join('')}</details>`; }).join('') : empty('card', 'Sem faturas', 'Lance compras no crédito escolhendo este cartão.')}
   <div class="btns"><button class="btn ghost" data-a="editCard" data-id="${c.id}">${ic('edit', 17)} Editar cartão</button></div>`;
+}
+
+/* ---------- parcelar fatura ---------- */
+function parcCalc() {
+  const f = UI.F, g = dv().inv.get(UI.sheet.key), total = g ? g.total : 0;
+  const ent = Math.max(0, numIn(f.entrada)), par = Math.max(0, numIn(f.parcel)), n = clamp(parseInt(f.n) || 0, 0, 120);
+  const fin = r2(total - ent), pay = r2(par * n), extra = r2(pay - fin);
+  return { g, total, ent, par, n, fin, pay, extra, ok: g && ent >= 0 && ent < total && par > 0 && n >= 1 };
+}
+function parcPrevHTML() {
+  const c = parcCalc(); if (!c.g) return '';
+  if (!(c.par > 0 && c.n >= 1)) return `<p class="sub" style="line-height:1.4">Informe o valor da parcela e em quantos meses para ver o resultado.</p>`;
+  const k = keyAdd(currentKey(), UI.F.first);
+  return `<div class="kp" style="margin-top:6px"><div><small>Valor financiado</small><b class="m">${fmt(Math.max(c.fin, 0))}</b></div><div><small>Você vai pagar</small><b class="m">${fmt(r2(c.pay + c.ent))}</b></div><div><small>Custo extra</small><b class="m">${fmt(Math.max(c.extra, 0))}</b></div><div><small>Por mês</small><b class="m">${fmt(c.par)}</b></div></div>
+  <p class="sub" style="margin-top:10px;line-height:1.45">A fatura de ${fmt(c.total)} deixa de contar${c.ent > 0 ? `, a entrada de ${fmt(c.ent)} sai hoje` : ''} e você passa a pagar ${fmt(c.par)} por mês durante ${c.n} ${c.n > 1 ? 'meses' : 'mês'}, a partir de ${keyLabel(k)}.</p>`;
+}
+function openParc(key) {
+  UI.F = { entrada: '', parcel: '', n: '', first: 1, method: 'Pix' };
+  UI.sheet = { type: 'parcFat', key }; renderSheet();
+}
+function shParcFat() {
+  const f = UI.F, g = dv().inv.get(UI.sheet.key), c = g ? cardById(g.cardId) : null;
+  if (!g) return hd('Parcelar fatura') + empty('card', 'Fatura não encontrada', '');
+  return `${hd('Parcelar fatura')}
+  <div class="row"><div class="t"><b>${esc(c ? c.name : 'Cartão')} · ${keyLabel(ym(g.due))}</b><span>vence ${dShort(g.due)}</span></div><div class="a">${M(g.total)}</div></div>
+  <div class="row2" style="margin-top:12px">${fld('Entrada (R$)', inpF('entrada', f.entrada, 'inputmode="decimal" placeholder="0,00"'))}${fld('Parcelas', inpF('n', f.n, 'inputmode="numeric" placeholder="6"'))}</div>
+  ${fld('Valor de cada parcela (R$)', inpF('parcel', f.parcel, 'inputmode="decimal" placeholder="0,00"'))}
+  ${fld('1ª parcela', `<div class="chips">${[1, 2, 3].map(i => `<button class="chip ${f.first === i ? 'on' : ''}" data-a="parcFirst" data-v="${i}">${keyLabel(keyAdd(currentKey(), i))}</button>`).join('')}</div>`)}
+  ${fld('Entrada paga com', `<div class="chips">${['Pix', 'Débito', 'Dinheiro'].map(m => `<button class="chip ${f.method === m ? 'on' : ''}" data-a="parcMethod" data-v="${m}">${m}</button>`).join('')}</div>`)}
+  <div id="pfprev" style="margin-top:12px">${parcPrevHTML()}</div>
+  <div class="btns"><button class="btn" data-a="saveParc">${ic('check', 18, 2.6)} Parcelar fatura</button></div>`;
+}
+function saveParc() {
+  const c = parcCalc(), f = UI.F;
+  if (!c.g) return;
+  if (!(c.ent < c.total)) return toast('A entrada precisa ser menor que a fatura');
+  if (!(c.par > 0) || !(c.n >= 1)) return toast('Informe o valor e a quantidade de parcelas');
+  const card = cardById(c.g.cardId), name = card ? card.name : 'cartão', key = c.g.key;
+  const loan = { id: uid(), name: `Fatura ${name} parcelada`, bank: name, parcel: r2(c.par), total: c.n, startKey: keyAdd(currentKey(), f.first), day: 0, inv: key };
+  const tx = c.ent > 0 ? { id: uid(), ts: Date.now(), date: todayStr(), desc: `Entrada · fatura ${name}`, cat: 'Outros', sub: '', amount: r2(c.ent), method: f.method, cardId: '', n: 1, cur: 1, note: 'parcelamento de fatura', parc: key } : null;
+  mutate(S => { S.loans.push(loan); if (tx) S.tx.push(tx); (S.parc = S.parc || {})[key] = { loanId: loan.id, txId: tx ? tx.id : '' }; }, true);
+  UI.sheet = { type: 'cardDetail', id: c.g.cardId }; UI.F = null; renderSheet(); render();
+  toast('Fatura parcelada em ' + c.n + 'x de ' + fmt(c.par));
+}
+function undoParc(key) {
+  const p = S.parc && S.parc[key]; if (!p) return;
+  const loan = S.loans.find(l => l.id === p.loanId), tx = S.tx.find(t => t.id === p.txId), cardId = key.split('|')[0];
+  ask('Desfazer parcelamento?', 'A fatura volta a contar normalmente e a entrada e as parcelas são removidas.', 'Desfazer', () => {
+    mutate(S => { S.loans = S.loans.filter(l => l.id !== p.loanId); S.tx = S.tx.filter(t => t.id !== p.txId); delete S.parc[key]; }, true);
+    UI.sheet = { type: 'cardDetail', id: cardId }; renderSheet(); render(); toast('Parcelamento desfeito');
+  });
 }
 
 /* ---------- gasto fixo ---------- */
@@ -1563,6 +1616,8 @@ const A = {
   },
   /* cartões */
   addCard() { if (UI.sheet && UI.sheet.type === 'tx') UI.sheetBack = { F: UI.F, sheet: UI.sheet }; openCard(); },
+  parcOpen(el) { openParc(el.dataset.k); }, parcUndo(el) { undoParc(el.dataset.k); }, saveParc() { saveParc(); },
+  parcFirst(el) { UI.F.first = +el.dataset.v; renderSheet(); }, parcMethod(el) { UI.F.method = el.dataset.v; renderSheet(); },
   cardDetail(el) { UI.sheet = { type: 'cardDetail', id: el.dataset.id }; renderSheet(); },
   editCard(el) { openCard(el.dataset.id); }, cardKind(el) { UI.F.kind = el.dataset.v; renderSheet(); },
   saveCard() { saveCard(); },
@@ -1577,7 +1632,7 @@ const A = {
   delFixed() { const id = UI.F.id, rec = S.fixed.find(x => x.id === id); ask('Excluir gasto fixo?', 'Ele deixa de entrar no cálculo dos ciclos.', 'Excluir', () => { mutate(S => { S.fixed = S.fixed.filter(x => x.id !== id); }, true); closeSheet(); render(); toast('Gasto fixo excluído', () => mutate(S => S.fixed.push(rec))); }); },
   /* empréstimos */
   addLoan() { openLoan(); }, editLoan(el) { openLoan(el.dataset.id); }, saveLoan() { saveLoan(); },
-  delLoan() { const id = UI.F.id, rec = S.loans.find(x => x.id === id); ask('Excluir empréstimo?', 'Ele deixa de entrar no cálculo dos ciclos.', 'Excluir', () => { mutate(S => { S.loans = S.loans.filter(x => x.id !== id); }, true); closeSheet(); render(); toast('Empréstimo excluído', () => mutate(S => S.loans.push(rec))); }); },
+  delLoan() { const id = UI.F.id, rec = S.loans.find(x => x.id === id); ask('Excluir empréstimo?', 'Ele deixa de entrar no cálculo dos ciclos.', 'Excluir', () => { const pk = Object.entries(S.parc || {}).filter(([, v]) => v.loanId === id); mutate(S => { S.loans = S.loans.filter(x => x.id !== id); pk.forEach(([k]) => delete S.parc[k]); }, true); closeSheet(); render(); toast('Empréstimo excluído', () => mutate(S => { S.loans.push(rec); pk.forEach(([k, v]) => S.parc[k] = v); })); }); },
   /* patrimônio */
   snap() { const nw = netWorth(), key = currentKey(); mutate(S => { S.snaps = S.snaps.filter(x => x.key !== key); S.snaps.push({ key, net: nw.net, ativos: nw.ativos, passivos: nw.passivos }); }); toast(`${keyLabel(key)} salvo no histórico`); },
   /* ajustes */
@@ -1618,6 +1673,7 @@ document.addEventListener('input', e => {
   const t = e.target;
   if (t.dataset.f !== undefined && UI.F) {
     const k = t.dataset.f; if (k.startsWith('pre_') && UI.sheet && UI.sheet.type === 'card') { (UI.F.pre = UI.F.pre || {})[k.slice(4)] = t.value; return; } UI.F[k] = t.value;
+    if (UI.sheet && UI.sheet.type === 'parcFat') { const q = $('#pfprev'); if (q) q.innerHTML = parcPrevHTML(); }
     if (k === 'amount' || k === 'cur') { const p = $('#prev'); if (p && UI.sheet.type === 'tx') p.innerHTML = prevHTML(); const q = $('#sprev'); if (q) q.innerHTML = splitPrevHTML(); }
     if (k === 'date') { const p = $('#prev'); if (p) p.innerHTML = prevHTML(); }
   } else if (t.dataset.sh !== undefined && UI.F) { UI.F.split.shares[t.dataset.sh] = t.value; const q = $('#sprev'); if (q) q.innerHTML = splitPrevHTML(); }
@@ -1640,7 +1696,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && UI.sheet) A.closeSheet();
   if (e.key === 'Enter' && e.target.dataset && e.target.dataset.add) { e.preventDefault(); addItem(e.target.dataset.add); }
   else if (e.key === 'Enter' && UI.sheet && e.target.matches('input.inp, #f-amount') && !e.target.dataset.add) {
-    const t = UI.sheet.type; if (t === 'tx') { e.preventDefault(); e.target.blur(); saveTx(); } else if (t === 'card') A.saveCard(); else if (t === 'fixed') A.saveFixed(); else if (t === 'loan') A.saveLoan(); else if (t === 'friend') A.saveFriend(); else if (t === 'debt') A.saveDebt();
+    const t = UI.sheet.type; if (t === 'tx') { e.preventDefault(); e.target.blur(); saveTx(); } else if (t === 'card') A.saveCard(); else if (t === 'parcFat') A.saveParc(); else if (t === 'fixed') A.saveFixed(); else if (t === 'loan') A.saveLoan(); else if (t === 'friend') A.saveFriend(); else if (t === 'debt') A.saveDebt();
   }
 });
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (S.settings.theme === 'auto') applyTheme(); });
