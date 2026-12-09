@@ -542,6 +542,17 @@ function dv() {
     if (!g) { g = { key: it.inv, cardId: it.cardId, due: it.due, cyc: it.cyc, total: 0, items: [] }; inv.set(it.inv, g); }
     g.total = r2(g.total + it.amount); g.items.push(it);
   }
+  // saldo já comprometido informado no cartão (por mês de vencimento), sem criar compra
+  for (const c of S.cards) for (const [k, v] of Object.entries(c.pre || {})) {
+    if (!(v > 0)) continue;
+    const [y, m] = k.split('-').map(Number), due = new Date(y, m - 1, Math.min(clamp(c.due || 5, 1, 31), dim(y, m)));
+    const t = { id: 'pre:' + c.id + k, desc: 'Já comprometido (saldo inicial)', cat: 'Outros', method: 'Crédito', pre: true };
+    const it = { t, k: 1, N: 1, due, amount: r2(v), cyc: cycleKeyOf(due), cardId: c.id, inv: `${c.id}|${ym(due)}` };
+    inst.push(it);
+    let g = inv.get(it.inv);
+    if (!g) { g = { key: it.inv, cardId: c.id, due, cyc: it.cyc, total: 0, items: [] }; inv.set(it.inv, g); }
+    g.total = r2(g.total + it.amount); g.items.push(it);
+  }
   return (D = { inst, inv });
 }
 const invPaid = g => !!S.paid['inv:' + g.key];
@@ -1234,7 +1245,7 @@ function delTx() {
 /* ---------- cartão ---------- */
 function openCard(id) {
   const c = id ? cardById(id) : null;
-  UI.F = { id: c?.id || null, name: c?.name || '', limit: c ? String(c.limit).replace('.', ',') : '', closing: c?.closing || '', due: c?.due || '', kind: c?.kind || CARD_KINDS[S.cards.length % CARD_KINDS.length] };
+  UI.F = { id: c?.id || null, name: c?.name || '', limit: c ? String(c.limit).replace('.', ',') : '', closing: c?.closing || '', due: c?.due || '', kind: c?.kind || CARD_KINDS[S.cards.length % CARD_KINDS.length], pre: Object.fromEntries(Object.entries(c?.pre || {}).map(([k, v]) => [k, String(v).replace('.', ',')])) };
   UI.sheet = { type: 'card' }; renderSheet();
 }
 function shCard() {
@@ -1244,6 +1255,9 @@ function shCard() {
   ${fld('Limite total (R$)', inpF('limit', f.limit, 'inputmode="decimal" placeholder="0,00"'))}
   <div class="row2">${fld('Dia de fechamento', inpF('closing', f.closing, 'inputmode="numeric" placeholder="25"'))}${fld('Dia de vencimento', inpF('due', f.due, 'inputmode="numeric" placeholder="5"'))}</div>
   <p class="sub" style="margin-top:8px;line-height:1.4">Compras feitas até o dia de fechamento entram na fatura que vence no próximo vencimento. O app distribui as parcelas sozinho.</p>
+  <details class="adv" style="margin:12px 0 4px"${Object.keys(f.pre || {}).length ? ' open' : ''}><summary>Já tenho valores nas próximas faturas ${ic('chevD', 16)}</summary>
+  <p class="sub" style="margin:8px 0 10px;line-height:1.4">Informe o que já está comprometido em cada fatura (compras e parcelas feitas antes de usar o app). Entra no cálculo sem criar um gasto. Deixe em branco o que não tiver.</p>
+  <div class="row2">${Array.from({ length: 6 }, (_, i) => { const k = keyAdd(ym(today0()), i + (today0().getDate() > (parseInt(f.due) || 5) ? 1 : 0)); return fld(keyLabel(k), inpF('pre_' + k, (f.pre || {})[k] || '', 'inputmode="decimal" placeholder="0,00"')); }).join('')}</div></details>
   ${fld('Cor', `<div class="chips">${CARD_KINDS.map(k => `<button class="chip ${f.kind === k ? 'on' : ''}" data-a="cardKind" data-v="${k}"><span class="cd" style="background:${CARD_DOT[k]};width:16px;height:16px"></span></button>`).join('')}</div>`)}
   <div class="btns"><button class="btn" data-a="saveCard">${ic('check', 18, 2.6)} Salvar cartão</button></div>${f.id ? `<button class="btn danger" data-a="delCard">${ic('trash', 17)} Remover cartão</button>` : ''}`;
 }
@@ -1251,7 +1265,8 @@ function saveCard() {
   const f = UI.F, name = f.name.trim(), limit = numIn(f.limit), cl = parseInt(f.closing), du = parseInt(f.due);
   if (!name) return toast('Dê um nome ao cartão');
   if (!(cl >= 1 && cl <= 31) || !(du >= 1 && du <= 31)) return toast('Informe dias de fechamento e vencimento (1 a 31)');
-  const rec = { id: f.id || uid(), name, limit: r2(limit), closing: cl, due: du, kind: f.kind };
+  const pre = {}; Object.entries(f.pre || {}).forEach(([k, v]) => { const n = numIn(v); if (n > 0) pre[k] = r2(n); });
+  const rec = { id: f.id || uid(), name, limit: r2(limit), closing: cl, due: du, kind: f.kind, pre };
   mutate(S => upsert(S.cards, rec), true);
   if (UI.sheetBack) { const b = UI.sheetBack; UI.sheetBack = null; UI.F = b.F; UI.sheet = b.sheet; if (b.F.method === 'Crédito' && !b.F.cardId) b.F.cardId = rec.id; renderSheet(); render(); }
   else { closeSheet(); render(); }
@@ -1264,7 +1279,7 @@ function shCardDetail() {
   return `${hd(esc(c.name))}${ccTile(c, true).replace('data-a="cardDetail"', 'data-a="noop"')}
   <div class="kp" style="margin-top:14px"><div><small>Limite</small><b class="m">${fmt(c.limit)}</b></div><div><small>Comprometido</small><b class="m">${fmt(st.used)}</b></div><div><small>Livre</small><b class="m">${fmt(st.avail)}</b></div><div><small>Parcelas futuras</small><b class="m">${fmt(st.comprom)}</b></div></div>
   <h3>Faturas</h3>${invs.length ? invs.map(g => { const on = invPaid(g); return `<div class="row ${on ? 'done' : ''}"><button class="ck ${on ? 'on' : ''}" data-a="togglePaidSheet" data-pk="inv:${g.key}" aria-label="Marcar paga">${ic('check', 15, 3)}</button><div class="t"><b>${keyLabel(ym(g.due))}</b><span>vence ${dShort(g.due)} · ${g.items.length} parcela${g.items.length > 1 ? 's' : ''}${on ? ' · paga' : ''}</span></div><div class="a">${M(g.total)}</div></div>
-    <details class="adv" style="margin:0 0 6px"><summary>Ver compras ${ic('chevD', 16)}</summary>${g.items.map(i => `<div class="row" style="padding:7px 0"><div class="t"><b style="font-size:14px">${esc(i.t.desc)}</b><span>${esc(i.t.cat)} · parcela ${i.k}/${i.N}</span></div><div class="a" style="font-size:14px">${M(i.amount)}</div></div>`).join('')}</details>`; }).join('') : empty('card', 'Sem faturas', 'Lance compras no crédito escolhendo este cartão.')}
+    <details class="adv" style="margin:0 0 6px"><summary>Ver compras ${ic('chevD', 16)}</summary>${g.items.map(i => `<div class="row" style="padding:7px 0"><div class="t"><b style="font-size:14px">${esc(i.t.desc)}</b><span>${i.t.pre ? 'valor informado no cartão' : `${esc(i.t.cat)} · parcela ${i.k}/${i.N}`}</span></div><div class="a" style="font-size:14px">${M(i.amount)}</div></div>`).join('')}</details>`; }).join('') : empty('card', 'Sem faturas', 'Lance compras no crédito escolhendo este cartão.')}
   <div class="btns"><button class="btn ghost" data-a="editCard" data-id="${c.id}">${ic('edit', 17)} Editar cartão</button></div>`;
 }
 
@@ -1602,7 +1617,7 @@ document.addEventListener('click', e => {
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.dataset.f !== undefined && UI.F) {
-    const k = t.dataset.f; UI.F[k] = t.value;
+    const k = t.dataset.f; if (k.startsWith('pre_') && UI.sheet && UI.sheet.type === 'card') { (UI.F.pre = UI.F.pre || {})[k.slice(4)] = t.value; return; } UI.F[k] = t.value;
     if (k === 'amount' || k === 'cur') { const p = $('#prev'); if (p && UI.sheet.type === 'tx') p.innerHTML = prevHTML(); const q = $('#sprev'); if (q) q.innerHTML = splitPrevHTML(); }
     if (k === 'date') { const p = $('#prev'); if (p) p.innerHTML = prevHTML(); }
   } else if (t.dataset.sh !== undefined && UI.F) { UI.F.split.shares[t.dataset.sh] = t.value; const q = $('#sprev'); if (q) q.innerHTML = splitPrevHTML(); }
