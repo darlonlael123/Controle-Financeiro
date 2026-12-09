@@ -1278,11 +1278,11 @@ function shCardDetail() {
   const st = cardStats(c), nowYm = ym(today0()), prevYm = keyAdd(nowYm, -1);
   const invs = st.invs.filter(g => ym(g.due) >= prevYm).slice(0, 14);
   return `${hd(esc(c.name))}${ccTile(c, true).replace('data-a="cardDetail"', 'data-a="noop"')}
-  <div class="kp" style="margin-top:14px"><div><small>Limite</small><b class="m">${fmt(c.limit)}</b></div><div><small>Comprometido</small><b class="m">${fmt(st.used)}</b></div><div><small>Livre</small><b class="m">${fmt(st.avail)}</b></div><div><small>Parcelas futuras</small><b class="m">${fmt(st.comprom)}</b></div></div>
+  <div class="kp" style="margin-top:14px"><div><small>Limite</small><b class="m">${fmt(c.limit)}</b></div><div><small>Comprometido</small><b class="m">${fmt(st.used)}</b></div><div><small>Livre</small><b class="m">${fmt(st.avail)}</b></div><div><small>Nas faturas seguintes</small><b class="m">${fmt(st.comprom)}</b></div></div>
   <h3>Faturas</h3>${invs.length ? invs.map(g => { const on = invPaid(g); return `<div class="row ${on || g.parceled ? 'done' : ''}"><button class="ck ${on || g.parceled ? 'on' : ''}" ${g.parceled ? 'data-a="noop"' : `data-a="togglePaidSheet" data-pk="inv:${g.key}"`} aria-label="Marcar paga">${ic('check', 15, 3)}</button><div class="t"><b>${keyLabel(ym(g.due))}</b><span>vence ${dShort(g.due)} · ${g.items.length} item${g.items.length > 1 ? 's' : ''}${on ? ' · paga' : ''}${g.parceled ? ' · parcelada' : ''}</span></div><div class="a">${M(g.total)}</div></div>
     ${g.parceled ? `<button class="btn ghost sm" style="margin:0 0 8px" data-a="parcUndo" data-k="${g.key}">${ic('x', 15)} Desfazer parcelamento</button>` : (!on && ym(g.due) >= nowYm ? `<button class="btn ghost sm" style="margin:0 0 8px" data-a="parcOpen" data-k="${g.key}">${ic('repeat', 15)} Parcelar esta fatura</button>` : '')}
     <details class="adv" style="margin:0 0 6px"><summary>Ver compras ${ic('chevD', 16)}</summary>${g.items.map(i => `<div class="row" style="padding:7px 0"><div class="t"><b style="font-size:14px">${esc(i.t.desc)}</b><span>${i.t.pre ? 'valor informado no cartão' : `${esc(i.t.cat)} · parcela ${i.k}/${i.N}`}</span></div><div class="a" style="font-size:14px">${M(i.amount)}</div></div>`).join('')}</details>`; }).join('') : empty('card', 'Sem faturas', 'Lance compras no crédito escolhendo este cartão.')}
-  <div class="btns"><button class="btn ghost" data-a="editCard" data-id="${c.id}">${ic('edit', 17)} Editar cartão</button></div>`;
+  <div class="btns">${st.open.length ? `<button class="btn" data-a="parcOpen" data-k="${st.atual.key}">${ic('repeat', 18, 2.4)} Parcelar fatura</button>` : ''}<button class="btn ghost" data-a="editCard" data-id="${c.id}">${ic('edit', 17)} Editar cartão</button></div>`;
 }
 
 /* ---------- parcelar fatura ---------- */
@@ -1308,6 +1308,7 @@ function shParcFat() {
   if (!g) return hd('Parcelar fatura') + empty('card', 'Fatura não encontrada', '');
   return `${hd('Parcelar fatura')}
   <div class="row"><div class="t"><b>${esc(c ? c.name : 'Cartão')} · ${keyLabel(ym(g.due))}</b><span>vence ${dShort(g.due)}</span></div><div class="a">${M(g.total)}</div></div>
+  ${cardStats(c).open.length > 1 ? fld('Qual fatura?', `<div class="chips">${cardStats(c).open.map(x => `<button class="chip ${x.key === g.key ? 'on' : ''}" data-a="parcInv" data-k="${x.key}">${keyLabel(ym(x.due))}</button>`).join('')}</div>`) : ''}
   <div class="row2" style="margin-top:12px">${fld('Entrada (R$)', inpF('entrada', f.entrada, 'inputmode="decimal" placeholder="0,00"'))}${fld('Parcelas', inpF('n', f.n, 'inputmode="numeric" placeholder="6"'))}</div>
   ${fld('Valor de cada parcela (R$)', inpF('parcel', f.parcel, 'inputmode="decimal" placeholder="0,00"'))}
   ${fld('1ª parcela', `<div class="chips">${[1, 2, 3].map(i => `<button class="chip ${f.first === i ? 'on' : ''}" data-a="parcFirst" data-v="${i}">${keyLabel(keyAdd(currentKey(), i))}</button>`).join('')}</div>`)}
@@ -1400,7 +1401,7 @@ function shSettings() {
   <h3>Tipos de receita</h3>${listChips('itypes', st.incomeTypes, x => x === 'Salário')}
   <h3>Seus dados</h3>
   <p class="sub" style="margin-bottom:12px;line-height:1.45">Tudo fica salvo somente neste navegador. Faça backup de vez em quando, principalmente antes de limpar o navegador ou trocar de aparelho.</p>
-  <div class="stack"><button class="btn ghost" data-a="exportJson">${ic('download', 18)} Exportar backup (.json)</button><button class="btn ghost" data-a="importJson">${ic('upload', 18)} Importar backup</button><button class="btn ghost" data-a="exportCsv">${ic('download', 18)} Exportar lançamentos (.csv)</button><button class="btn ghost" data-a="loadDemo">${ic('sparkle', 18)} Carregar dados de exemplo</button><button class="btn danger" data-a="wipe">${ic('trash', 17)} Apagar todos os dados</button></div>
+  <div class="stack"><button class="btn ghost" data-a="exportJson">${ic('download', 18)} Exportar backup (.json)</button><button class="btn ghost" data-a="importJson">${ic('upload', 18)} Importar backup</button><button class="btn ghost" data-a="exportCsv">${ic('download', 18)} Exportar lançamentos (.csv)</button><button class="btn ghost" data-a="loadDemo">${ic('sparkle', 18)} Carregar dados de exemplo</button><button class="btn danger" data-a="wipe">${ic('trash', 17)} Apagar todos os dados</button></div><p class="sub" style="text-align:center;margin-top:14px">Prumo · versão 08/12 noite · parcelar fatura</p>
   <input type="file" id="file-in" accept="application/json,.json" style="display:none">`;
 }
 function setSetting(k, v) {
@@ -1617,7 +1618,7 @@ const A = {
   /* cartões */
   addCard() { if (UI.sheet && UI.sheet.type === 'tx') UI.sheetBack = { F: UI.F, sheet: UI.sheet }; openCard(); },
   parcOpen(el) { openParc(el.dataset.k); }, parcUndo(el) { undoParc(el.dataset.k); }, saveParc() { saveParc(); },
-  parcFirst(el) { UI.F.first = +el.dataset.v; renderSheet(); }, parcMethod(el) { UI.F.method = el.dataset.v; renderSheet(); },
+  parcInv(el) { UI.sheet.key = el.dataset.k; renderSheet(); }, parcFirst(el) { UI.F.first = +el.dataset.v; renderSheet(); }, parcMethod(el) { UI.F.method = el.dataset.v; renderSheet(); },
   cardDetail(el) { UI.sheet = { type: 'cardDetail', id: el.dataset.id }; renderSheet(); },
   editCard(el) { openCard(el.dataset.id); }, cardKind(el) { UI.F.kind = el.dataset.v; renderSheet(); },
   saveCard() { saveCard(); },
