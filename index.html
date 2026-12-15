@@ -699,8 +699,8 @@ function friendBalance(fid) {
    - Mudanças são detectadas comparando S com um "shadow" (hash por registro).
    - Conflito: vence o registro com updated_at mais recente.
    ============================================================ */
-const SB_URL = 'https://rdudyctrheojeogoabub.supabase.co';
-const SB_KEY = 'sb_publishable_LvaWI592k2YL9mU_UhtIOw_IkrAl8kP';   // chave pública (publishable)
+const SB_URL = 'https://ogjsvnqmawuytuihrzho.supabase.co';
+const SB_KEY = 'sb_publishable_TN_W4ydV2j8ikj9FIGQ4og_7TcUKxcv';   // chave pública (publishable)
 const LEGACY_KEY = 'prumo.v1';
 const KINDS = ['cards', 'tx', 'incomes', 'fixed', 'loans', 'reserve', 'friends', 'debts'];
 
@@ -851,7 +851,7 @@ const Cloud = {
   async start() {
     if (!window.supabase) { authView('offline'); return; }
     this.recovering = /type=recovery/.test(location.hash + location.search);
-    this.sb = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: 'sb-gastos-auth' } });
+    this.sb = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: 'sb-prumo-auth' } });
     this.sb.auth.onAuthStateChange((ev, session) => {
       setTimeout(() => {
         if (ev === 'PASSWORD_RECOVERY') { this.recovering = true; authView('recovery'); }
