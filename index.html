@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <title>Prumo · Controle financeiro</title>
 <meta name="theme-color" content="#F2F1EC">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -337,6 +338,17 @@ details.adv[open] summary{margin-bottom:12px}
 }
 @media(max-width:380px){.big{font-size:42px}.cgrid{grid-template-columns:repeat(3,1fr)}}
 @media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+
+/* login / nuvem */
+#auth,#cmodal{position:fixed;inset:0;z-index:300;background:var(--bg);display:grid;place-items:center;padding:24px;overflow:auto}
+#cmodal{z-index:310}
+.ab{width:100%;max-width:400px}
+.at{font-size:26px;font-weight:800;letter-spacing:-.03em;margin:14px 0 6px}
+.amsg{min-height:20px;margin:12px 2px 10px;font-size:14px;line-height:1.4;color:var(--muted);font-weight:600}
+.amsg.err{color:var(--neg)}.amsg.ok{color:var(--pos)}
+.stack{display:flex;flex-direction:column;gap:10px}
+.spin{width:34px;height:34px;border-radius:50%;border:4px solid var(--surface3);border-top-color:var(--ink);margin:0 auto;animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
 </style>
 </head>
 <body>
@@ -457,7 +469,7 @@ const CARD_DOT = { ink: '#1B211E', lime: '#C9EB4F', lav: '#BFB5F4', mint: '#9ED9
 const METHOD_ICON = { 'Pix': 'pix', 'Débito': 'card', 'Dinheiro': 'cash', 'Crédito': 'card' };
 
 /* ---------- estado ---------- */
-const LS_KEY = 'prumo.v1';
+let LS_KEY = null;                               // definido após o login: prumo.u.<id do usuário>
 function defaults() {
   return {
     v: 1,
@@ -470,7 +482,7 @@ function defaults() {
     cards: [], tx: [], incomes: [], fixed: [], loans: [], reserve: [], snaps: [], paid: {}, friends: [], debts: [], parc: {},
   };
 }
-let S = load();
+let S = defaults();
 function load() {
   try {
     const raw = localStorage.getItem(LS_KEY);
@@ -480,8 +492,10 @@ function load() {
 }
 let warnedSave = false;
 function save() {
+  if (!LS_KEY) return;
   try { localStorage.setItem(LS_KEY, JSON.stringify(S)); }
   catch (e) { if (!warnedSave) { warnedSave = true; toast('Não foi possível salvar neste navegador. Faça um backup.'); } }
+  try { Cloud.changed(); } catch (e) { console.warn('sync', e); }
 }
 let D = null;                                   // cache de derivados
 function mutate(fn, silent) { fn(S); D = null; save(); if (!silent) render(); }
@@ -676,6 +690,361 @@ function friendBalance(fid) {
   let owed = 0, owe = 0;
   S.debts.filter(d => d.fid === fid).flatMap(debtInst).filter(i => !i.paid).forEach(i => { if (i.d.dir === 'owed') owed += i.amount; else owe += i.amount; });
   return { owed: r2(owed), owe: r2(owe), net: r2(owed - owe) };
+}
+/* ============================================================
+   Nuvem: login (Supabase Auth) + sincronização dos dados
+   - O app continua calculando tudo em cima de S (memória).
+   - Cada registro vira uma linha em public.gastos_registros
+     (user_id, kind, id, data jsonb, deleted, updated_at).
+   - Mudanças são detectadas comparando S com um "shadow" (hash por registro).
+   - Conflito: vence o registro com updated_at mais recente.
+   ============================================================ */
+const SB_URL = 'https://rdudyctrheojeogoabub.supabase.co';
+const SB_KEY = 'sb_publishable_LvaWI592k2YL9mU_UhtIOw_IkrAl8kP';   // chave pública (publishable)
+const LEGACY_KEY = 'prumo.v1';
+const KINDS = ['cards', 'tx', 'incomes', 'fixed', 'loans', 'reserve', 'friends', 'debts'];
+
+const cyrb53 = (str, seed = 0) => {
+  let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;
+  for (let i = 0, ch; i < str.length; i++) { ch = str.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+};
+const splitKey = key => { const i = key.indexOf(':'); return [key.slice(0, i), key.slice(i + 1)]; };
+
+/* estado -> mapa chave->valor (cada chave = um registro na nuvem) */
+function flatten(st) {
+  const m = new Map();
+  for (const k of KINDS) (st[k] || []).forEach(r => { if (!r.id) r.id = uid(); m.set(k + ':' + r.id, r); });
+  (st.snaps || []).forEach(r => { if (r && r.key) m.set('snaps:' + r.key, r); });
+  for (const [k, v] of Object.entries(st.paid || {})) m.set('paid:' + k, { v });
+  for (const [k, v] of Object.entries(st.parc || {})) m.set('parc:' + k, v);
+  m.set('settings:main', st.settings);
+  return m;
+}
+function getVal(kind, id) {                       // valor atual de um registro em S
+  if (kind === 'settings') return S.settings;
+  if (kind === 'paid') return S.paid && id in S.paid ? { v: S.paid[id] } : undefined;
+  if (kind === 'parc') return S.parc ? S.parc[id] : undefined;
+  if (kind === 'snaps') return (S.snaps || []).find(x => x.key === id);
+  if (KINDS.includes(kind)) return (S[kind] || []).find(x => x.id === id);
+}
+
+const Cloud = {
+  sb: null, user: null, admin: false, meta: null, recovering: false, pushing: false, pulling: false,
+  lastOk: 0, err: '', timer: null, users: null, mode: 'login',
+  online: () => navigator.onLine !== false,
+  pending() { return this.meta ? Object.keys(this.meta.dirty).length : 0; },
+
+  /* ---------- meta local (shadow/ts/dirty/cursor) ---------- */
+  metaKey: () => 'prumo.sync.' + Cloud.user.id,
+  metaLoad() {
+    let m = null; try { m = JSON.parse(localStorage.getItem(this.metaKey())); } catch (e) { }
+    this.fresh = !(m && m.shadow);                 // sem controle de sincronização: o cache local não é autoridade
+    this.meta = m && m.shadow ? m : { shadow: {}, ts: {}, dirty: {}, cursor: '' };
+    if (!localStorage.getItem(LS_KEY)) this.meta = { shadow: {}, ts: {}, dirty: {}, cursor: '' };   // cache sumiu: recomeça do zero
+  },
+  metaSave() { try { localStorage.setItem(this.metaKey(), JSON.stringify(this.meta)); } catch (e) { } },
+
+  /* ---------- detectar o que mudou em S desde a última vez ---------- */
+  diff(stamp) {
+    const m = this.meta, flat = flatten(S), now = stamp || Date.now();
+    for (const [key, val] of flat) {
+      const h = cyrb53(JSON.stringify(val));
+      if (m.shadow[key] !== h) { m.shadow[key] = h; m.ts[key] = now; m.dirty[key] = 1; }
+    }
+    for (const key of Object.keys(m.shadow)) {
+      if (!flat.has(key) && m.shadow[key] !== 'del') { m.shadow[key] = 'del'; m.ts[key] = now; m.dirty[key] = 1; }
+    }
+    this.metaSave();
+  },
+  changed() { if (!this.user || !this.meta) return; this.diff(); this.schedule(1500); },
+  schedule(ms) { clearTimeout(this.timer); this.timer = setTimeout(() => this.sync(false), ms); },
+
+  /* ---------- envio ---------- */
+  async push() {
+    const m = this.meta; if (!this.user || this.pushing || !this.online()) return false;
+    this.pushing = true;
+    try {
+      for (; ;) {
+        const keys = Object.keys(m.dirty).slice(0, 200); if (!keys.length) break;
+        const sent = {};
+        const rows = keys.map(key => {
+          const [kind, id] = splitKey(key), del = m.shadow[key] === 'del'; sent[key] = m.ts[key];
+          return { kind, id, data: del ? {} : (getVal(kind, id) || {}), deleted: del, updated_at: new Date(m.ts[key] || 1).toISOString() };
+        });
+        const { error } = await this.sb.rpc('gastos_sync_upsert', { rows });
+        if (error) throw error;
+        keys.forEach(key => {
+          if (m.ts[key] === sent[key]) { delete m.dirty[key]; if (m.shadow[key] === 'del') { delete m.shadow[key]; delete m.ts[key]; } }
+        });
+        this.metaSave();
+      }
+      this.err = ''; this.lastOk = Date.now(); return true;
+    } catch (e) { this.err = e.message || String(e); return false; }
+    finally { this.pushing = false; }
+  },
+
+  /* ---------- recebimento ---------- */
+  async fetchRows(full) {
+    const m = this.meta;
+    const since = full || !m.cursor ? '1970-01-01T00:00:00Z' : new Date(Date.parse(m.cursor) - 120000).toISOString();
+    const out = []; let from = 0;
+    for (; ;) {
+      const { data, error } = await this.sb.from('gastos_registros').select('kind,id,data,deleted,updated_at,synced_at')
+        .gt('synced_at', since).order('synced_at', { ascending: true }).order('kind').order('id').range(from, from + 999);
+      if (error) throw error;
+      out.push(...data); if (data.length < 1000) break; from += 1000;
+    }
+    return out;
+  },
+  applyRow(r) {
+    const m = this.meta, key = r.kind + ':' + r.id, ru = Date.parse(r.updated_at), live = !r.deleted;
+    if ((m.ts[key] || 0) >= ru) return false;               // o local é igual ou mais novo
+    const d = r.data || {};
+    if (r.kind === 'settings') { if (!live) return false; S.settings = { ...defaults().settings, ...d }; }
+    else if (r.kind === 'paid') { if (!S.paid) S.paid = {}; if (live) S.paid[r.id] = d.v; else delete S.paid[r.id]; }
+    else if (r.kind === 'parc') { if (!S.parc) S.parc = {}; if (live) S.parc[r.id] = d; else delete S.parc[r.id]; }
+    else if (r.kind === 'snaps') { S.snaps = (S.snaps || []).filter(x => x.key !== r.id); if (live) S.snaps.push(d); }
+    else if (KINDS.includes(r.kind)) {
+      const a = S[r.kind] || (S[r.kind] = []), i = a.findIndex(x => x.id === r.id);
+      if (live) { if (i >= 0) a[i] = d; else a.push(d); } else if (i >= 0) a.splice(i, 1);
+    } else return false;
+    const v = getVal(r.kind, r.id);
+    m.shadow[key] = v === undefined ? 'del' : cyrb53(JSON.stringify(v));
+    m.ts[key] = ru; delete m.dirty[key];
+    return true;
+  },
+  async pull(full) {
+    if (!this.user || this.pulling || !this.online()) return 0;
+    this.pulling = true;
+    try {
+      const rows = await this.fetchRows(full), m = this.meta; let n = 0;
+      for (const r of rows) { if (this.applyRow(r)) n++; if (r.synced_at && (!m.cursor || r.synced_at > m.cursor)) m.cursor = r.synced_at; }
+      if (n) { D = null; try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) { } }
+      this.metaSave(); this.err = ''; this.lastOk = Date.now();
+      return n;
+    } catch (e) { this.err = e.message || String(e); return 0; }
+    finally { this.pulling = false; }
+  },
+  async sync(rerender = true) {
+    if (!this.user) return;
+    if (!this.online()) { this.err = 'offline'; return; }
+    await this.push();
+    const n = await this.pull(false);
+    if (n && typeof render === 'function') { try { render(); } catch (e) { } }
+    if (this.pending() && !this.err) this.schedule(3000);
+    if (UI.sheet && UI.sheet.type === 'settings' && rerender) { const st = $('#cloud-status'); if (st) st.textContent = this.statusText(); }
+  },
+  async flush() { await this.push(); return this.pending() === 0; },
+  statusText() {
+    const p = this.pending();
+    const al = p > 1 ? 'alterações' : 'alteração';
+    if (!this.online()) return `Sem conexão${p ? ` · ${p} ${al} aguardando envio` : ''}`;
+    if (this.err && this.err !== 'offline') return `Não foi possível sincronizar agora${p ? ` · ${p} pendente${p > 1 ? 's' : ''}` : ''}`;
+    if (p) return `Enviando ${p} ${al}…`;
+    return this.lastOk ? `Sincronizado às ${new Date(this.lastOk).toTimeString().slice(0, 5)}` : 'Conectado';
+  },
+
+  /* ---------- sessão ---------- */
+  async start() {
+    if (!window.supabase) { authView('offline'); return; }
+    this.recovering = /type=recovery/.test(location.hash + location.search);
+    this.sb = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: 'sb-gastos-auth' } });
+    this.sb.auth.onAuthStateChange((ev, session) => {
+      setTimeout(() => {
+        if (ev === 'PASSWORD_RECOVERY') { this.recovering = true; authView('recovery'); }
+        else if (ev === 'SIGNED_OUT') { if (this.user) this.leave(); authView('login'); }
+        else if (session && session.user && !this.recovering && (!this.user || this.user.id !== session.user.id)) this.enter(session.user);
+      }, 0);
+    });
+    let session = null;
+    try { ({ data: { session } } = await this.sb.auth.getSession()); } catch (e) { }
+    if (this.recovering && session) { authView('recovery'); return; }
+    if (!session && !this.user && !this.recovering) {
+      const last = localStorage.getItem('prumo.lastuid');          // sem rede: usa o cache do último usuário
+      if (last && !this.online() && localStorage.getItem('prumo.u.' + last)) this.enter({ id: last, email: localStorage.getItem('prumo.lastmail') || '' });
+      else authView('login');
+    }
+  },
+  async enter(user) {
+    this.user = user; this.admin = false; localStorage.setItem('prumo.lastuid', user.id); if (user.email) localStorage.setItem('prumo.lastmail', user.email);
+    LS_KEY = 'prumo.u.' + user.id;
+    const had = !!localStorage.getItem(LS_KEY);
+    S = had ? load() : defaults(); D = null;
+    this.metaLoad(); if (had) this.diff(this.fresh ? 1 : 0);
+    hideAuth(); applyTheme();
+    if (had) { try { render(); } catch (e) { } } else showSplash('Sincronizando seus dados…');
+    await this.push();
+    await this.pull(true);
+    hideSplash();
+    this.checkAdmin();
+    await legacyPrompt();
+    UI.cyc = null; boot();
+    this.listen();
+  },
+  leave() {
+    clearTimeout(this.timer); this.user = null; this.meta = null; this.admin = false; this.users = null;
+    LS_KEY = null; S = defaults(); D = null; closeSheet && closeSheet();
+  },
+  listen() {
+    if (this._l) return; this._l = true;
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this.sync(); });
+    window.addEventListener('online', () => this.sync());
+    setInterval(() => { if (document.visibilityState === 'visible') this.sync(); }, 45000);
+  },
+  async checkAdmin() {
+    try { const { data } = await this.sb.from('app_admins').select('user_id').eq('user_id', this.user.id).maybeSingle(); this.admin = !!data; } catch (e) { this.admin = false; }
+  },
+  async signOut() {
+    this.diff();
+    if (!(await this.flush())) { toast('Há alterações ainda não enviadas. Conecte-se à internet antes de sair.'); return; }
+    const uid0 = this.user.id;
+    try { localStorage.removeItem('prumo.u.' + uid0); localStorage.removeItem('prumo.sync.' + uid0); } catch (e) { }
+    await this.sb.auth.signOut();
+  },
+  async loadUsers() {
+    const { data, error } = await this.sb.from('profiles').select('id,email,created_at').order('created_at', { ascending: false });
+    if (error) throw error; this.users = data; return data;
+  },
+};
+
+/* ---------- dados antigos (localStorage v1) ---------- */
+function legacyRead() {
+  try {
+    const raw = localStorage.getItem(LEGACY_KEY); if (!raw) return null;
+    const o = JSON.parse(raw), d = defaults(), L = { ...d, ...o, settings: { ...d.settings, ...(o.settings || {}) } };
+    const n = KINDS.reduce((a, k) => a + (L[k] || []).length, 0);
+    return { L, n, has: n > 0 || !!(o.settings && o.settings.onboarded), raw };
+  } catch (e) { return null; }
+}
+const legacyDone = () => localStorage.getItem('prumo.mig.' + Cloud.user.id) === 'done';
+async function legacyPrompt() {
+  const lg = legacyRead();
+  if (!lg || !lg.has || legacyDone()) return;
+  await new Promise(res => {
+    const modal = html => { const el = $('#cmodal') || document.body.appendChild(Object.assign(document.createElement('div'), { id: 'cmodal' })); el.innerHTML = `<div class="ab" style="max-width:420px">${html}</div>`; return el; };
+    const ask1 = () => {
+      const el = modal(`<h2>Encontrei dados salvos neste celular</h2>
+        <p class="sub" style="line-height:1.5;margin:10px 0 4px">São ${lg.L.tx.length} lançamentos, ${lg.L.cards.length} cartões, ${lg.L.fixed.length} gastos fixos, ${lg.L.loans.length} empréstimos e ${lg.L.friends.length} amigos. Quer enviar tudo para a sua conta?</p>
+        <p class="sub" style="line-height:1.5;margin:6px 0 14px">Nada será apagado deste celular. Registros que já estiverem na nuvem não são duplicados.</p>
+        <div class="stack"><button class="btn" id="m-go">Enviar para a minha conta</button><button class="btn ghost" id="m-bk">Baixar backup deste celular antes</button><button class="btn ghost" id="m-no">Agora não</button></div>`);
+      $('#m-go').onclick = go; $('#m-no').onclick = () => { el.remove(); res(); };
+      $('#m-bk').onclick = () => { download(`prumo-backup-celular-${todayStr()}.json`, lg.raw, 'application/json'); toast('Backup baixado'); };
+    };
+    const go = async () => {
+      modal(`<h2>Enviando…</h2><p class="sub" style="margin-top:10px">Não feche o app.</p>`);
+      try {
+        const r = await legacyUpload(lg.L);
+        modal(`<h2>Pronto ✔</h2><p class="sub" style="line-height:1.5;margin:10px 0 6px">Conferi na nuvem: <b>${r.found} de ${r.sent}</b> registros estão salvos${r.skipped ? ` (${r.skipped} já existiam na nuvem e foram mantidos)` : ''}.</p>
+          <p class="sub" style="line-height:1.5;margin:6px 0 14px">Os dados antigos continuam guardados neste celular. Depois de conferir seus números, você pode apagá-los em Ajustes → Conta.</p><button class="btn" id="m-ok">Continuar</button>`);
+        $('#m-ok').onclick = () => { $('#cmodal').remove(); res(); };
+      } catch (e) {
+        modal(`<h2>Não consegui enviar</h2><p class="sub" style="line-height:1.5;margin:10px 0 14px">${esc(e.message || String(e))}<br>Seus dados continuam intactos neste celular. Verifique a conexão e tente de novo.</p><div class="stack"><button class="btn" id="m-re">Tentar de novo</button><button class="btn ghost" id="m-no2">Agora não</button></div>`);
+        $('#m-re').onclick = go; $('#m-no2').onclick = () => { $('#cmodal').remove(); res(); };
+      }
+    };
+    ask1();
+  });
+}
+async function legacyUpload(L) {
+  const flat = flatten(L), rows = [];
+  for (const [key, val] of flat) {
+    const [kind, id] = splitKey(key), ts = (typeof val.ts === 'number' && val.ts > 1e11) ? val.ts : 1;   // sem data de edição = o mais antigo possível
+    rows.push({ kind, id, data: val, deleted: false, updated_at: new Date(ts).toISOString() });
+  }
+  let applied = 0;
+  for (let i = 0; i < rows.length; i += 200) {
+    const { data, error } = await Cloud.sb.rpc('gastos_sync_upsert', { rows: rows.slice(i, i + 200) });
+    if (error) throw error; applied += (typeof data === 'number' ? data : 0);
+  }
+  const server = await Cloud.fetchRows(true), have = new Set(server.map(r => r.kind + ':' + r.id));
+  const found = rows.filter(r => have.has(r.kind + ':' + r.id)).length;
+  if (found < rows.length) throw new Error(`Só ${found} de ${rows.length} registros foram confirmados na nuvem.`);
+  localStorage.setItem('prumo.mig.' + Cloud.user.id, 'done');
+  for (const r of server) Cloud.applyRow(r);
+  const m = Cloud.meta; server.forEach(r => { if (r.synced_at && (!m.cursor || r.synced_at > m.cursor)) m.cursor = r.synced_at; });
+  D = null; save(); Cloud.metaSave();
+  return { sent: rows.length, found, skipped: Math.max(0, rows.length - applied) };
+}
+
+/* ---------- telas de login ---------- */
+function hideAuth() { const a = $('#auth'); if (a) a.remove(); }
+function showSplash(t) { hideAuth(); const el = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'auth' })); el.innerHTML = `<div class="ab" style="text-align:center"><div class="spin"></div><p class="sub" style="margin-top:16px">${esc(t)}</p></div>`; }
+function hideSplash() { hideAuth(); }
+const LOGO = `<svg width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="19" fill="var(--ink)"/><path d="M21 47V18h13a10.5 10.5 0 0 1 0 21H27" fill="none" stroke="#D8F46C" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+function authView(mode, msg, kind) {
+  Cloud.mode = mode; applyTheme();
+  let a = $('#auth'); if (!a) a = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'auth' }));
+  const T = { login: ['Entrar', 'Entrar'], signup: ['Criar conta', 'Criar conta'], forgot: ['Esqueci minha senha', 'Enviar link'], recovery: ['Nova senha', 'Salvar nova senha'] }[mode];
+  if (mode === 'offline') {
+    a.innerHTML = `<div class="ab" style="text-align:center">${LOGO}<h2 class="at">Prumo</h2><p class="sub" style="line-height:1.5">Não consegui carregar o serviço de login. Verifique a internet e tente de novo.</p><button class="btn" style="margin-top:18px" onclick="location.reload()">Tentar de novo</button></div>`; return;
+  }
+  const f = (id, label, type, ph, ac) => `<div class="fld"><label for="${id}">${label}</label><input class="inp" id="${id}" type="${type}" placeholder="${ph || ''}" autocomplete="${ac}" ${type === 'email' ? 'inputmode="email" autocapitalize="none" autocorrect="off"' : ''}></div>`;
+  a.innerHTML = `<div class="ab"><div style="text-align:center">${LOGO}<h2 class="at">${mode === 'login' ? 'Bem-vindo ao Prumo' : T[0]}</h2><p class="sub" style="line-height:1.45;margin:0 6px">${mode === 'recovery' ? 'Escolha uma nova senha para a sua conta.' : mode === 'forgot' ? 'Informe seu e-mail para receber o link de redefinição.' : 'Seus dados ficam salvos na sua conta e acompanham você em qualquer celular.'}</p></div>
+  <form id="af" novalidate>${mode !== 'recovery' ? f('a-email', 'E-mail', 'email', 'voce@email.com', 'email') : ''}${mode !== 'forgot' ? f('a-pass', mode === 'recovery' ? 'Nova senha' : 'Senha', 'password', mode === 'login' ? '' : 'mínimo 8 caracteres', mode === 'login' ? 'current-password' : 'new-password') : ''}${mode === 'signup' || mode === 'recovery' ? f('a-pass2', 'Repita a senha', 'password', '', 'new-password') : ''}
+  <p id="a-msg" class="amsg ${kind || ''}" role="status">${msg ? esc(msg) : ''}</p>
+  <button class="btn" type="submit" id="a-go">${T[1]}</button></form>
+  <div class="stack" style="margin-top:12px">${mode === 'login' ? `<button class="btn ghost" data-m="signup">Criar conta</button><button class="btn ghost" data-m="forgot">Esqueci minha senha</button>` : mode === 'recovery' ? '' : `<button class="btn ghost" data-m="login">Voltar para Entrar</button>`}</div></div>`;
+  a.querySelectorAll('[data-m]').forEach(b => b.onclick = () => authView(b.dataset.m));
+  $('#af').onsubmit = ev => { ev.preventDefault(); authSubmit(mode); };
+  const first = $('#a-email') || $('#a-pass'); if (first && !msg) setTimeout(() => { try { first.focus(); } catch (e) { } }, 50);
+}
+async function authSubmit(mode) {
+  const email = ($('#a-email') ? $('#a-email').value : '').trim(), pw = $('#a-pass') ? $('#a-pass').value : '', pw2 = $('#a-pass2') ? $('#a-pass2').value : '';
+  const say = (t, k) => { const m = $('#a-msg'); if (m) { m.textContent = t; m.className = 'amsg ' + (k || ''); } };
+  const btn = $('#a-go'), busy = v => { btn.disabled = v; btn.style.opacity = v ? .6 : 1; };
+  const sb = Cloud.sb, back = location.origin + location.pathname;
+  if (mode !== 'recovery' && !/^\S+@\S+\.\S+$/.test(email)) return say('Informe um e-mail válido.', 'err');
+  if (mode !== 'forgot' && !pw) return say('Informe a senha.', 'err');
+  if ((mode === 'signup' || mode === 'recovery') && pw.length < 8) return say('A senha precisa ter pelo menos 8 caracteres.', 'err');
+  if ((mode === 'signup' || mode === 'recovery') && pw !== pw2) return say('As senhas não são iguais.', 'err');
+  if (!Cloud.online()) return say('Sem conexão com a internet.', 'err');
+  busy(true); say('');
+  try {
+    if (mode === 'login') {
+      const { error } = await sb.auth.signInWithPassword({ email, password: pw });
+      if (error) throw error;
+    } else if (mode === 'signup') {
+      const { data, error } = await sb.auth.signUp({ email, password: pw, options: { emailRedirectTo: back } });
+      if (error) throw error;
+      if (data.user && data.user.identities && data.user.identities.length === 0) { busy(false); return say('Este e-mail já tem conta. Use "Voltar para Entrar".', 'err'); }
+      if (!data.session) { authView('login', 'Enviamos um link de confirmação para o seu e-mail. Confirme e depois entre aqui.', 'ok'); return; }
+    } else if (mode === 'forgot') {
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: back });
+      if (error) throw error;
+      authView('login', 'Se esse e-mail tiver conta, você vai receber um link para redefinir a senha.', 'ok'); return;
+    } else if (mode === 'recovery') {
+      const { data, error } = await sb.auth.updateUser({ password: pw });
+      if (error) throw error;
+      Cloud.recovering = false; history.replaceState(null, '', location.pathname);
+      if (data.user) { await Cloud.enter(data.user); return; }
+    }
+  } catch (e) {
+    const t = String(e.message || e);
+    say(/invalid login/i.test(t) ? 'E-mail ou senha incorretos.' : /confirm/i.test(t) ? 'Confirme seu e-mail pelo link que enviamos antes de entrar.' : /rate limit|too many/i.test(t) ? 'Muitas tentativas. Aguarde alguns minutos.' : /same password|different from the old/i.test(t) ? 'Escolha uma senha diferente da anterior.' : 'Não deu certo: ' + t, 'err');
+  }
+  busy(false);
+}
+
+/* ---------- blocos de interface (Ajustes e Admin) ---------- */
+function cloudBlock() {
+  if (!Cloud.user) return '';
+  const lg = legacyRead(), legacy = lg && lg.has;
+  return `<h3 style="margin-top:12px">Conta</h3>
+  <div class="row"><div class="t"><b>${esc(Cloud.user.email || '')}</b><span id="cloud-status">${esc(Cloud.statusText())}</span></div></div>
+  <div class="stack" style="margin-top:10px"><button class="btn ghost" data-a="cloudSync">${ic('repeat', 17)} Sincronizar agora</button>
+  ${Cloud.admin ? `<button class="btn ghost" data-a="cloudAdmin">${ic('users', 17)} Painel admin</button>` : ''}
+  ${legacy && !legacyDone() ? `<button class="btn ghost" data-a="cloudLegacy">${ic('upload', 17)} Enviar dados deste celular para a conta</button>` : ''}
+  ${legacy && legacyDone() ? `<button class="btn ghost" data-a="cloudDelLegacy">${ic('trash', 17)} Apagar dados antigos deste celular</button>` : ''}
+  <button class="btn ghost" data-a="cloudSignOut">${ic('x', 17)} Sair da conta</button></div>`;
+}
+function shAdmin() {
+  const u = Cloud.users;
+  return `${hd('Painel admin')}<p class="sub" style="line-height:1.45;margin:4px 0 10px">Lista de usuários cadastrados. Por segurança, você não tem acesso aos dados financeiros de ninguém.</p>
+  ${!u ? `<p class="sub">Carregando…</p>` : `<div class="h">Usuários<small class="m">${u.length}</small></div>` + (u.length ? u.map(x => `<div class="row"><div class="t"><b>${esc(x.email || '(sem e-mail)')}</b><span>criado em ${esc(new Date(x.created_at).toLocaleDateString('pt-BR'))}</span></div></div>`).join('') : empty('users', 'Nenhum usuário', ''))}
+  <p class="sub" style="line-height:1.45;margin-top:14px">Para remover um usuário de vez, use Authentication → Users no painel do Supabase.</p>`;
 }
 
 /* =========================================================
@@ -1083,7 +1452,7 @@ const hd = (title) => `<div class="hd"><h2>${title}</h2><button class="rb" data-
 function renderSheet() {
   const sh = UI.sheet, el = $('#sheet');
   if (!sh) return;
-  const fn = { tx: shTx, card: shCard, fixed: shFixed, loan: shLoan, settings: shSettings, cardDetail: shCardDetail, parcFat: shParcFat, confirm: shConfirm, onboard: shOnboard, friend: shFriend, friendDetail: shFriendDetail, debt: shDebt }[sh.type];
+  const fn = { tx: shTx, card: shCard, fixed: shFixed, loan: shLoan, settings: shSettings, cardDetail: shCardDetail, parcFat: shParcFat, admin: shAdmin, confirm: shConfirm, onboard: shOnboard, friend: shFriend, friendDetail: shFriendDetail, debt: shDebt }[sh.type];
   const old = $('.sh', el), st = old ? old.scrollTop : 0, was = el.classList.contains('open');
   const ae = document.activeElement, fk = ae && ae.dataset ? (ae.dataset.f || ae.dataset.s) : null, fa = ae && ae.dataset && ae.dataset.f ? 'f' : 's', pos = ae && ae.selectionStart;
   el.className = 'sw open' + (was ? ' re' : '');
@@ -1390,6 +1759,7 @@ function shSettings() {
   const listChips = (list, arr, locked) => `<div class="chips">${arr.map((x, i) => `<span class="chip sm x ${locked && locked(x) ? '' : ''}">${esc(typeof x === 'string' ? x : x.name)}${locked && locked(x) ? '' : `<button data-a="rmItem" data-list="${list}" data-i="${i}" aria-label="Remover" style="display:grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--surface3)">${ic('x', 11, 2.6)}</button>`}</span>`).join('')}</div>
   <div class="row2" style="grid-template-columns:1fr auto;margin-top:10px"><input class="inp" id="new-${list}" data-add="${list}" placeholder="Adicionar…" style="min-height:44px;padding:10px 14px"><button class="btn sm dark" data-a="addItem" data-list="${list}">${ic('plus', 16, 2.4)}</button></div>`;
   return `${hd('Ajustes')}
+  ${cloudBlock()}
   <h3 style="margin-top:12px">Você</h3>
   ${fld('Seu nome', `<input class="inp" data-s="name" value="${esc(st.name)}" placeholder="Como quer ser chamado?">`, 'style="margin-top:0"')}
   <div class="row2">${fld('Salário mensal (R$)', `<input class="inp" data-s="salary" inputmode="decimal" value="${num(st.salary)}" placeholder="0,00">`)}${fld('Dia do recebimento', `<input class="inp" data-s="payday" inputmode="numeric" value="${st.payday}">`)}</div>
@@ -1401,7 +1771,7 @@ function shSettings() {
   <h3>Tipos de receita</h3>${listChips('itypes', st.incomeTypes, x => x === 'Salário')}
   <h3>Seus dados</h3>
   <p class="sub" style="margin-bottom:12px;line-height:1.45">Tudo fica salvo somente neste navegador. Faça backup de vez em quando, principalmente antes de limpar o navegador ou trocar de aparelho.</p>
-  <div class="stack"><button class="btn ghost" data-a="exportJson">${ic('download', 18)} Exportar backup (.json)</button><button class="btn ghost" data-a="importJson">${ic('upload', 18)} Importar backup</button><button class="btn ghost" data-a="exportCsv">${ic('download', 18)} Exportar lançamentos (.csv)</button><button class="btn ghost" data-a="loadDemo">${ic('sparkle', 18)} Carregar dados de exemplo</button><button class="btn danger" data-a="wipe">${ic('trash', 17)} Apagar todos os dados</button></div><p class="sub" style="text-align:center;margin-top:14px">Prumo · versão 08/12 noite · parcelar fatura</p>
+  <div class="stack"><button class="btn ghost" data-a="exportJson">${ic('download', 18)} Exportar backup (.json)</button><button class="btn ghost" data-a="importJson">${ic('upload', 18)} Importar backup</button><button class="btn ghost" data-a="exportCsv">${ic('download', 18)} Exportar lançamentos (.csv)</button><button class="btn danger" data-a="wipe">${ic('trash', 17)} Apagar todos os dados</button></div><p class="sub" style="text-align:center;margin-top:14px">Prumo · versão 14/12 · login e nuvem</p>
   <input type="file" id="file-in" accept="application/json,.json" style="display:none">`;
 }
 function setSetting(k, v) {
@@ -1423,7 +1793,7 @@ function shOnboard() {
   <h2 style="font-size:26px;font-weight:800;letter-spacing:-.03em;margin:14px 0 6px">Bem-vindo ao Prumo</h2><p style="color:var(--muted);line-height:1.45;margin:0 8px">Em 3 campos o app já mostra quanto você pode gastar por dia.</p></div>
   ${fld('Seu nome', inpF('name', f.name, 'placeholder="Como quer ser chamado?"'))}
   <div class="row2">${fld('Salário mensal (R$)', inpF('salary', f.salary, 'inputmode="decimal" placeholder="0,00"'))}${fld('Dia do recebimento', inpF('payday', f.payday, 'inputmode="numeric"'))}</div>
-  <div class="btns" style="flex-direction:column"><button class="btn" data-a="onboardGo">Começar do zero</button><button class="btn ghost" data-a="loadDemo">Ver com dados de exemplo</button></div>`;
+  <div class="btns" style="flex-direction:column"><button class="btn" data-a="onboardGo">Começar do zero</button></div>`;
 }
 
 /* =========================================================
@@ -1445,7 +1815,7 @@ function importJson(file) {
     try {
       const o = JSON.parse(rd.result);
       if (!o || typeof o !== 'object' || !o.settings || !Array.isArray(o.tx) || !Array.isArray(o.cards)) throw new Error('formato');
-      ask('Importar backup?', 'Isso substitui todos os dados atuais pelos do arquivo.', 'Importar', () => { const d = defaults(); S = { ...d, ...o, settings: { ...d.settings, ...o.settings } }; D = null; save(); UI.cyc = null; closeSheet(); render(); toast('Backup importado'); }, false);
+      ask('Importar backup?', 'Isso substitui todos os dados da sua conta pelos do arquivo, em todos os celulares.', 'Importar', () => { const d = defaults(); S = { ...d, ...o, settings: { ...d.settings, ...o.settings } }; D = null; save(); UI.cyc = null; closeSheet(); render(); toast('Backup importado'); }, false);
     } catch (e) { toast('Arquivo inválido. Use um backup exportado pelo Prumo.'); }
   };
   rd.readAsText(file);
@@ -1643,11 +2013,16 @@ const A = {
     const l = el.dataset.list, i = Number(el.dataset.i);
     mutate(S => { const st = S.settings; if (l === 'cats') st.categories.splice(i, 1); else if (l === 'methods') { if (st.methods.length > 1) st.methods.splice(i, 1); } else if (l === 'itypes') st.incomeTypes.splice(i, 1); }, true); renderSheet(); render();
   },
+  cloudSync() { toast('Sincronizando…'); Cloud.sync().then(() => { const st = $('#cloud-status'); if (st) st.textContent = Cloud.statusText(); toast(Cloud.err && Cloud.err !== 'offline' ? 'Não foi possível sincronizar' : Cloud.err === 'offline' ? 'Sem conexão' : 'Tudo sincronizado'); }); },
+  cloudSignOut() { ask('Sair da conta?', 'Seus dados continuam salvos na nuvem. Para voltar, é só entrar de novo com e-mail e senha.', 'Sair', () => { closeSheet(); Cloud.signOut(); }); },
+  cloudAdmin() { Cloud.users = null; UI.sheet = { type: 'admin' }; renderSheet(); Cloud.loadUsers().then(() => renderSheet()).catch(e => { closeSheet(); toast('Sem permissão para listar usuários'); }); },
+  cloudLegacy() { closeSheet(); legacyPrompt().then(() => { UI.cyc = null; render(); }); },
+  cloudDelLegacy() { ask('Apagar dados antigos deste celular?', 'Eles já foram enviados para a sua conta. Só apague depois de conferir que os números na nuvem estão certos. Não dá para desfazer.', 'Apagar', () => { try { localStorage.removeItem(LEGACY_KEY); } catch (e) { } closeSheet(); toast('Dados antigos apagados deste celular'); }); },
   exportJson() { download(`prumo-backup-${todayStr()}.json`, JSON.stringify(S, null, 2), 'application/json'); toast('Backup baixado'); },
   importJson() { const f = $('#file-in'); f.value = ''; f.click(); },
   exportCsv() { exportCsv(); },
   loadDemo() { loadDemo(); },
-  wipe() { ask('Apagar todos os dados?', 'Isso remove lançamentos, cartões e configurações deste navegador. Não dá para desfazer; exporte um backup antes se precisar.', 'Apagar tudo', () => { const th = S.settings.theme; S = defaults(); S.settings.theme = th; D = null; save(); UI.cyc = null; closeSheet(); render(); openOnboard(); }); },
+  wipe() { ask('Apagar todos os dados?', 'Isso apaga lançamentos, cartões e configurações da sua conta, em TODOS os celulares. Não dá para desfazer; exporte um backup antes se precisar.', 'Apagar tudo', () => { const th = S.settings.theme; S = defaults(); S.settings.theme = th; D = null; save(); UI.cyc = null; closeSheet(); render(); openOnboard(); }); },
   onboardGo() { const f = UI.F; mutate(S => { S.settings.name = f.name.trim(); S.settings.salary = Math.max(0, r2(numIn(f.salary))); S.settings.payday = clamp(parseInt(f.payday) || 5, 1, 31); S.settings.onboarded = true; }, true); UI.cyc = null; closeSheet(); render(); toast('Tudo pronto! Toque no + para lançar um gasto.'); },
 };
 function addItem(list) {
@@ -1712,8 +2087,8 @@ function boot() {
   if (!S.settings.onboarded && !has) openOnboard();
   try { navigator.storage?.persist?.(); } catch (e) { }
 }
-window.__prumo = { get S() { return S; }, summary, bills, netWorth, projection, cardStats, installmentsOf, cycleKeyOf, currentKey, cycleRange, UI, render };
-boot();
+window.__prumo = { get S() { return S; }, Cloud, flatten, summary, bills, netWorth, projection, cardStats, installmentsOf, cycleKeyOf, currentKey, cycleRange, UI, render };
+Cloud.start();
 </script>
 </body>
 </html>
