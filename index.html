@@ -912,12 +912,22 @@ const Cloud = {
 
 /* ---------- dados antigos (localStorage v1) ---------- */
 function legacyRead() {
-  try {
-    const raw = localStorage.getItem(LEGACY_KEY); if (!raw) return null;
-    const o = JSON.parse(raw), d = defaults(), L = { ...d, ...o, settings: { ...d.settings, ...(o.settings || {}) } };
-    const n = KINDS.reduce((a, k) => a + (L[k] || []).length, 0);
-    return { L, n, has: n > 0 || !!(o.settings && o.settings.onboarded), raw };
-  } catch (e) { return null; }
+  // Procura dados locais fora da conta atual: o formato antigo (prumo.v1) e contas anteriores
+  // deste aparelho (prumo.u.<id>), p.ex. de antes de o Prumo ganhar projeto próprio de login.
+  // Fica com o que tiver mais registros.
+  let best = null;
+  const keys = [LEGACY_KEY];
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('prumo.u.') && k !== LS_KEY) keys.push(k); } } catch (e) { }
+  for (const key of keys) {
+    try {
+      const raw = localStorage.getItem(key); if (!raw) continue;
+      const o = JSON.parse(raw), d = defaults(), L = { ...d, ...o, settings: { ...d.settings, ...(o.settings || {}) } };
+      const n = KINDS.reduce((a, k) => a + (L[k] || []).length, 0);
+      const c = { L, n, has: n > 0 || !!(o.settings && o.settings.onboarded), raw };
+      if (c.has && (!best || c.n > best.n)) best = c;
+    } catch (e) { }
+  }
+  return best;
 }
 const legacyDone = () => localStorage.getItem('prumo.mig.' + Cloud.user.id) === 'done';
 async function legacyPrompt() {
